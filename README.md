@@ -1,6 +1,5 @@
-# memory-treemap
 
-A native Rust/egui port of `memory-treemap.ps1`. It takes a snapshot of Windows memory usage and draws it as a
+takes a snapshot of Windows memory usage and draws it as a
 treemap: category → app → process, plus the non-process parts of RAM (kernel, modified, standby, free).
 
 ```
@@ -72,11 +71,3 @@ The scan attributes shared pages as follows:
   one (proportional set size).
 
 Layout is a squarified treemap (`src/treemap.rs`); apps are grouped into categories by process name in `src/model.rs`.
-
-## Differences from the PowerShell version
-
-* Output is a native window instead of `memory-treemap.html`; the summary stats, legend, explanation panel and
-  table view were dropped (the explanation moved here).
-* App names are matched case-insensitively everywhere.
-* The "(N apps)" count next to cross-app files only counts apps involved in sharing that file. The C# scan
-  also counted whichever app first touched each page, plus app index 0.
