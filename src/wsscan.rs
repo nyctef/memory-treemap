@@ -7,16 +7,7 @@
 //!   gets 1/ShareCount of each one (proportional set size).
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
-use windows::Win32::Foundation::{CloseHandle, GetLastError};
-use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQueryEx};
-use windows::Win32::System::ProcessStatus::{GetMappedFileNameW, K32QueryWorkingSet};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
-
-const MEM_COMMIT: u32 = 0x1000;
-const MEM_IMAGE: u32 = 0x100_0000;
-const MEM_MAPPED: u32 = 0x4_0000;
-const ERROR_BAD_LENGTH: u32 = 24;
+use crate::winapi::ProcessHandle;
 
 #[derive(Default)]
 pub struct ScanResult {
@@ -58,7 +49,7 @@ pub fn scan(procs: &[(u32, String)]) -> ScanResult {
             app_names.push(app_l.clone());
             app_names.len() as i32 - 1
         });
-        let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, false, *pid) }) else {
+        let Some(h) = ProcessHandle::open(*pid) else {
             continue;
         };
 
@@ -66,32 +57,15 @@ pub fn scan(procs: &[(u32, String)]) -> ScanResult {
         let mut regions: Vec<Region> = Vec::new();
         let mut name_cache: HashMap<u64, Option<u32>> = HashMap::new();
         let mut addr: u64 = 0;
-        loop {
-            let mut m = MEMORY_BASIC_INFORMATION::default();
-            let got = unsafe {
-                VirtualQueryEx(
-                    h,
-                    Some(addr as usize as *const c_void),
-                    &mut m,
-                    size_of::<MEMORY_BASIC_INFORMATION>(),
-                )
-            };
-            if got == 0 {
-                break;
-            }
-            let start = m.BaseAddress as usize as u64;
-            let size = m.RegionSize as u64;
+        while let Some(m) = h.query_region(addr) {
+            let (start, size) = (m.base, m.size);
             if size == 0 {
                 break;
             }
-            if m.State.0 == MEM_COMMIT && (m.Type.0 == MEM_IMAGE || m.Type.0 == MEM_MAPPED) {
-                let ab = m.AllocationBase as usize as u64;
+            if m.file_backed {
+                let ab = m.alloc_base;
                 let fid = *name_cache.entry(ab).or_insert_with(|| {
-                    let n = unsafe { GetMappedFileNameW(h, m.AllocationBase, &mut name_buf) } as usize;
-                    if n == 0 {
-                        return None;
-                    }
-                    let fname = String::from_utf16_lossy(&name_buf[..n]);
+                    let fname = h.mapped_file_name(ab, &mut name_buf)?;
                     Some(*file_ids.entry(fname.clone()).or_insert_with(|| {
                         files.push(fname);
                         files.len() as u32 - 1
@@ -108,31 +82,13 @@ pub fn scan(procs: &[(u32, String)]) -> ScanResult {
         }
 
         // working set
-        let mut ok = false;
-        for _ in 0..6 {
-            let ok_now = unsafe { K32QueryWorkingSet(h, buf.as_mut_ptr() as *mut c_void, (buf.len() * 8) as u32) }.as_bool();
-            if ok_now {
-                ok = true;
-                break;
-            }
-            if unsafe { GetLastError() }.0 == ERROR_BAD_LENGTH {
-                let n = buf[0] as usize; // entry count the kernel wanted to return
-                buf = vec![0; n + 65536 + 1];
-            } else {
-                break;
-            }
-        }
-        unsafe {
-            let _ = CloseHandle(h);
-        }
-        if !ok {
+        let Some(entries) = h.query_working_set(&mut buf) else {
             continue;
-        }
+        };
         res.scanned.insert(*pid);
 
-        let n = (buf[0] as usize).min(buf.len() - 1);
         let mut anon_pss = 0.0f64;
-        for &e in &buf[1..=n] {
+        for &e in entries {
             let sc = ((e >> 5) & 7) as u32;
             let shared = (e >> 8) & 1 != 0;
             if !shared || sc <= 1 {
